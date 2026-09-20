@@ -19,14 +19,22 @@ class ParadigmRuntime:
         *,
         confidence_threshold: float = 0.90,
         ood_gate: TrustedSubspaceGate | None = None,
+        action_validator: Callable[[np.ndarray, str], bool] | None = None,
     ) -> None:
         self.reflex = reflex
         self.deliberate = deliberate
         self.confidence_threshold = confidence_threshold
         self.ood_gate = ood_gate
+        self.action_validator = action_validator
 
-    def decide(self, features: np.ndarray) -> Prediction:
+    def decide(self, features: np.ndarray, *, force_deliberation: str = "") -> Prediction:
         x = np.asarray(features, dtype=np.float64)
+
+        reason = force_deliberation
+        if not reason and self.reflex.metadata.get("selection_feasible") is False:
+            reason = "uncertified_reflex"
+        if reason:
+            return Prediction(self.deliberate(x), 0.0, {}, False, "deliberative", reason)
 
         if self.ood_gate is not None and not bool(self.ood_gate.accept(x)[0]):
             action = self.deliberate(x)
@@ -40,6 +48,9 @@ class ParadigmRuntime:
             )
 
         action, confidence, probabilities = self.reflex.predict(x)
+        if self.action_validator is not None and not self.action_validator(x, action):
+            return Prediction(self.deliberate(x), confidence, probabilities, False,
+                              "deliberative", "invalid_action")
         if confidence >= self.confidence_threshold:
             return Prediction(
                 action=action,
