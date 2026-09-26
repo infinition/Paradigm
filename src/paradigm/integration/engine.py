@@ -4,6 +4,10 @@ import pickle
 import re
 import threading
 import time
+import uuid
+from collections import Counter
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -133,6 +137,7 @@ class Paradigm:
         self._closed_episodes = 0
         self._log: list[DecisionLog] = []
         self._pending: dict[str, DecisionLog] = {}
+        self._sessions: dict[str, tuple] = {}
         self.counters: dict[str, int] = {
             "reflex_decisions": 0,
             "deliberative_decisions": 0,
@@ -149,11 +154,34 @@ class Paradigm:
         }
         self.llm_tokens_spent = 0
         self.llm_latency_ms_spent = 0.0
+        self.model_usage = {"responses": 0, "input_tokens": 0, "output_tokens": 0, "latency_ms": 0.0}
 
     # ------------------------------------------------------------------ decide
 
     def _new_episode_id(self) -> str:
-        return f"ep-{int(time.time() * 1000)}-{id(self) & 0xFFFF:x}"
+        return f"ep-{uuid.uuid4().hex}"
+
+    @contextmanager
+    def episode_session(self, session: str, *, close: bool = False):
+        """Keep concurrent application episodes isolated while sharing the compiler.
+
+        The service lock serializes each event, not entire missions. Without a
+        session bucket, an interleaved failure can invalidate another mission's data.
+        In-flight episodes are intentionally not restored from persistent storage.
+        """
+        with self._lock:
+            outer = (self._episode_id, self._episode_steps, self._pending)
+            if session not in self._sessions:
+                self._sessions[session] = (self._new_episode_id(), [], {})
+            self._episode_id, self._episode_steps, self._pending = self._sessions[session]
+            try:
+                yield
+            finally:
+                if close:
+                    self._sessions.pop(session, None)
+                else:
+                    self._sessions[session] = (self._episode_id, self._episode_steps, self._pending)
+                self._episode_id, self._episode_steps, self._pending = outer
 
     @property
     def family_scoped(self) -> bool:
@@ -221,12 +249,17 @@ class Paradigm:
             result["reason"] = "trusted"
         return result
 
-    def decide(self, state: ParadigmState, actions: tuple[str, ...] | None = None) -> ReflexDecision | DeliberateDecision:
+    def decide(self, state: ParadigmState, actions: tuple[str, ...] | None = None, *,
+               action_validator: Callable[[str], str | None] | None = None) -> ReflexDecision | DeliberateDecision:
         start = time.perf_counter()
         with self._lock:
             if actions is not None:
                 state = ParadigmState.from_dict({**state.to_dict(), "available_actions": list(actions)})
             info = self.explain(state)
+            if info["authorized"] and action_validator is not None:
+                rejection = action_validator(str(info["proposed_action"]))
+                if rejection:
+                    info = {**info, "authorized": False, "reason": rejection}
             latency = (time.perf_counter() - start) * 1e3
             step_index = len(self._episode_steps)
             sampled = bool(
@@ -384,6 +417,20 @@ class Paradigm:
 
     # --------------------------------------------------------------- telemetry
 
+    def record_model_response(self, usage: dict[str, Any] | None) -> dict[str, Any]:
+        """Provider-level accounting includes text-only responses and counts batches once.
+
+        This is separate from legacy per-tool observations, so old clients keep
+        working and new clients never double-count one provider response.
+        """
+        with self._lock:
+            usage = usage or {}
+            self.model_usage["responses"] += 1
+            self.model_usage["input_tokens"] += max(0, int(usage.get("entree", 0)))
+            self.model_usage["output_tokens"] += max(0, int(usage.get("sortie", 0)))
+            self.model_usage["latency_ms"] += max(0.0, float(usage.get("latency_ms", 0.0)))
+            return dict(self.model_usage)
+
     def telemetry(self) -> dict[str, Any]:
         with self._lock:
             deliberative = self.counters["deliberative_decisions"]
@@ -398,10 +445,14 @@ class Paradigm:
                 "natural_model_calls": deliberative - shadow,
                 "shadow_sample_model_calls": shadow,
                 "llm_calls_avoided": reflex,
+                "fallback_reasons": dict(Counter(row.reason for row in self._log
+                                                  if row.source == "deliberative" and row.reason)),
+                "inflight_sessions": len(self._sessions),
                 "net_calls_avoided_after_sampling": reflex - shadow,
                 "shadow_sampler": self.shadow_sampler.to_dict() if self.shadow_sampler is not None else None,
                 "equivalence_contract": self._contract_record(),
                 "llm_tokens_spent": self.llm_tokens_spent,
+                "provider_usage": dict(self.model_usage),
                 "llm_tokens_avoided_estimate": int(round(reflex * mean_tokens)),
                 "llm_latency_ms_avoided_estimate": reflex * mean_latency,
                 "active_reflex_version": self.compiler.state.version,
@@ -442,6 +493,9 @@ class Paradigm:
                 "compiler": self.compiler, "action_templates": self.action_templates, "counters": self.counters,
                 # Stream position: keeps compile-point labels and the shadow schedule continuous across a reload.
                 "episode_counter": self._episode_counter, "closed_episodes": self._closed_episodes,
+                "llm_tokens_spent": self.llm_tokens_spent,
+                "llm_latency_ms_spent": self.llm_latency_ms_spent,
+                "model_usage": self.model_usage,
             }
             tmp = path.with_suffix(path.suffix + ".tmp")
             with tmp.open("wb") as fh:
@@ -456,4 +510,7 @@ class Paradigm:
         engine.counters.update(payload.get("counters") or {})
         engine._episode_counter = int(payload.get("episode_counter", 0))
         engine._closed_episodes = int(payload.get("closed_episodes", 0))
+        engine.llm_tokens_spent = int(payload.get("llm_tokens_spent", 0))
+        engine.llm_latency_ms_spent = float(payload.get("llm_latency_ms_spent", 0))
+        engine.model_usage.update(payload.get("model_usage") or {})
         return engine

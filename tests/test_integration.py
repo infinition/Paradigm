@@ -720,3 +720,106 @@ def test_trace_sink_writes_image_counts_never_image_payloads(tmp_path):
     step = [r for r in _read_trace(tmp_path / "trace.jsonl") if r["record"] == "step"][0]
     assert step["outcome_evidence"]["images"] == 1
     assert step["input_tokens"] == 900 and step["output_tokens"] == 120 and step["total_tokens"] == 1020
+
+
+def test_laruche_interleaved_sessions_never_mix_episode_evidence():
+    adapter = LaRucheAdapter()
+    engine = Paradigm(policy=adapter.policy())
+    bridge = LaRucheBridge(engine, adapter)
+    schemas = [{"name": "file_read"}]
+    for session in ("good", "bad"):
+        bridge.decide(session, [{"role": "Utilisateur", "contenu": session}], schemas)
+        bridge.observe(session, {"nom": "file_read", "args": {"path": session}},
+                       {"ok": True, "sortie": session})
+    bad = bridge.close("bad", "Erreur")
+    good = bridge.close("good", "Accomplie")
+    assert bad["steps"] == good["steps"] == 1
+    assert bad["episode"] != good["episode"]
+    assert len(engine.compiler.buffer.episodes) == 1
+    assert engine.compiler.buffer.episodes[0].traces[0].action == adapter.action_from_appel(
+        {"nom": "file_read", "args": {"path": "good"}})[0]
+    assert engine.telemetry()["inflight_sessions"] == 0
+
+
+def test_laruche_workspace_templates_transfer_and_survive_reload(tmp_path):
+    adapter = LaRucheAdapter()
+    engine = Paradigm(policy=adapter.policy())
+    bridge = LaRucheBridge(engine, adapter)
+    schemas = [{"name": n} for n in ("file_read", "shell_exec", "file_write", "task_complete")]
+    for i in range(20):
+        workspace = str(tmp_path / f"train-{i}")
+        messages = [{"role": "Utilisateur", "contenu": "Run the test suite and report"}]
+        for j in range(3):
+            out = bridge.decide(str(i), messages, schemas, workspace=workspace)
+            call = out.get("appel") or fixture_teacher(messages)
+            if call["nom"] == "file_read" and out["decision"]["source"] != "reflex":
+                call["args"] = {"path": workspace + "/README.md"}
+            result = {"ok": True, "sortie": "3 passed" if call["nom"] == "shell_exec" else "done"}
+            bridge.observe(str(i), call, result)
+            messages.append({"role": "Observation", "contenu": result["sortie"], "outil": call["nom"]})
+        bridge.close(str(i), "Accomplie")
+    engine.save(tmp_path / "state.pkl")
+    loaded = Paradigm.load(tmp_path / "state.pkl", policy=adapter.policy())
+    fresh = LaRucheBridge(loaded)
+    workspace = str(tmp_path / "never-seen")
+    messages = [{"role": "Utilisateur", "contenu": "Run the test suite and report"}]
+    first = fresh.decide("new", messages, schemas, workspace=workspace)
+    assert first["decision"]["source"] == "reflex"
+    fresh.observe("new", first["appel"], {"ok": True, "sortie": "3 passed"})
+    messages.append({"role": "Observation", "contenu": "3 passed", "outil": "shell_exec"})
+    second = fresh.decide("new", messages, schemas, workspace=workspace)
+    assert second["decision"]["source"] == "reflex"
+    assert second["appel"]["args"]["path"] == workspace + "/README.md"
+    assert loaded.action_templates is fresh.adapter.templates
+
+
+def test_laruche_portable_paths_cannot_escape_the_current_workspace(tmp_path):
+    adapter = LaRucheAdapter()
+    key = adapter.register_template("file_read", {"path": "workspace://../outside.txt"})
+    assert adapter.to_appel(ReflexDecision(action=key), str(tmp_path)) is None
+    key = adapter.register_template("file_read", {"path": "workspace://README.md"})
+    assert adapter.to_appel(ReflexDecision(action=key)) is None
+
+
+def test_laruche_test_summary_preserves_failures_at_end_of_output():
+    adapter = LaRucheAdapter()
+    text = "ok\n" + "x" * 2000 + "\n1 failed, 3 passed"
+    adapter.remember_result("s", "shell_exec#x", {"ok": False, "sortie": text})
+    state = adapter.encode_state("s", [], [])
+    assert state.features["last_output_kind"] == "tests_failed"
+
+
+def test_provider_accounting_counts_text_only_once_and_persists(tmp_path):
+    engine = Paradigm(policy=LaRucheAdapter().policy())
+    service = ParadigmService(engine)
+    code, usage = service.handle("POST", "/v1/laruche/model-response", {},
+                               {"usage": {"entree": 100, "sortie": 20, "latency_ms": 40}})
+    assert code == 200 and usage["responses"] == 1
+    assert engine.telemetry()["provider_usage"]["input_tokens"] == 100
+    engine.save(tmp_path / "usage.pkl")
+    loaded = Paradigm.load(tmp_path / "usage.pkl", policy=engine.policy)
+    assert loaded.telemetry()["provider_usage"] == engine.telemetry()["provider_usage"]
+
+
+def test_workspace_name_is_not_a_semantic_distribution_shift():
+    adapter = LaRucheAdapter()
+    a = adapter.encode_state('a', [{'role': 'Utilisateur', 'contenu': 'Read /tmp/work-a/README.md'}], [], workspace='/tmp/work-a')
+    b = adapter.encode_state('b', [{'role': 'Utilisateur', 'contenu': 'Read /tmp/work-b/README.md'}], [], workspace='/tmp/work-b')
+    assert a.goal == b.goal
+    negative = adapter.encode_state('c', [{'role': 'Utilisateur', 'contenu': 'Do not read /tmp/work-c/README.md'}], [], workspace='/tmp/work-c')
+    assert a.goal != negative.goal
+
+
+def test_unmaterializable_template_does_not_count_as_avoided_model_call():
+    adapter = LaRucheAdapter()
+    engine = Paradigm(policy=adapter.policy())
+    bridge = LaRucheBridge(engine, adapter)
+    for i in range(20):
+        laruche_episode(bridge, str(i), teacher=fixture_teacher)
+    engine.action_templates.clear()
+    before = engine.counters['reflex_decisions']
+    out = bridge.decide('without-template', [{'role': 'Utilisateur', 'contenu': 'Run the test suite and report'}],
+                        [{'name': n} for n in ('file_read', 'shell_exec', 'file_write', 'task_complete')])
+    assert out['decision']['source'] == 'deliberative'
+    assert out['decision']['reason'] == 'no_argument_template'
+    assert engine.counters['reflex_decisions'] == before

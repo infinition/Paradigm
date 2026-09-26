@@ -66,6 +66,8 @@ class ParadigmService:
                 rec = self.bridge.close(str(body.get("session", "default")), str(body.get("fin", "Autre")))
                 self._persist()
                 return 200, rec
+            if method == "POST" and path == "/v1/laruche/model-response":
+                return 200, self.engine.record_model_response(body.get("usage"))
             return 404, {"error": f"unknown route {method} {path}"}
 
 

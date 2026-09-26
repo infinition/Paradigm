@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from pathlib import Path
 
 from .contract import DeliberateDecision, Outcome, ParadigmState, ReflexDecision, VerifiedOutcome
 from .engine import Paradigm, ReflexPolicy
@@ -88,6 +89,20 @@ class LaRucheAdapter:
             if cmd is not None:
                 key = next(k for k in ("command", "cmd", "commande") if isinstance(args.get(k), str))
                 return {**args, key: canonical_shell(cmd, workspace)}
+        if nom in READ_ONLY_TOOLS and isinstance(args, dict) and workspace:
+            # Bind the validated relative role to the current workspace at execution.
+            # A file outside the workspace remains an exact, nonportable argument.
+            root = Path(workspace).resolve()
+            canonical = dict(args)
+            for key in ("path", "file_path", "directory", "chemin"):
+                value = args.get(key)
+                if not isinstance(value, str) or value.startswith("workspace://"):
+                    continue
+                path = Path(value)
+                path = path.resolve() if path.is_absolute() else (root / path).resolve()
+                if path.is_relative_to(root):
+                    canonical[key] = "workspace://" + path.relative_to(root).as_posix()
+            return canonical
         return args
 
     def reflex_capable(self, nom: str, args: Any, workspace: str | None = None) -> bool:
@@ -136,8 +151,12 @@ class LaRucheAdapter:
 
     # ----------------------------------------------------------- state encoding
 
-    def encode_state(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]]) -> ParadigmState:
-        goal = next((m.get("contenu", "") for m in messages if str(m.get("role", "")).lower() == "utilisateur"), "")[: self.goal_chars]
+    def encode_state(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
+                     workspace: str | None = None) -> ParadigmState:
+        goal = next((m.get("contenu", "") for m in messages if str(m.get("role", "")).lower() == "utilisateur"), "")
+        if workspace:
+            goal = goal.replace(workspace, "workspace")
+        goal = goal[: self.goal_chars]
         observations = [m for m in messages if str(m.get("role", "")).lower() == "observation"]
         recent = tuple(str(m.get("outil") or "?") for m in observations[-3:])
         last = self.last_results.get(session)
@@ -155,7 +174,7 @@ class LaRucheAdapter:
         risk = "low"
         features: dict[str, Any] = {
             "consecutive_failures": int(last.get("consecutive_failures", 0)) if last else 0,
-            "last_output_kind": ("image" if last.get("images") else self._output_kind(last["sortie"])) if last else "none",
+            "last_output_kind": ("image" if last.get("images") else last.get("output_kind", self._output_kind(last["sortie"]))) if last else "none",
         }
         return ParadigmState(
             domain="laruche",
@@ -174,15 +193,15 @@ class LaRucheAdapter:
 
     @staticmethod
     def _output_kind(sortie: str) -> str:
-        head = sortie[:800]
+        head = sortie[:800] + "\n" + sortie[-800:]
         for kind, pattern in (
-            ("tests_passed", r"\b(passed|ok)\b(?!.*(failed|error))"),
             ("tests_failed", r"\b(FAILED|failed|AssertionError)\b"),
             ("missing_module", r"ModuleNotFoundError|No module named"),
             ("syntax_error", r"SyntaxError"),
             ("name_error", r"NameError"),
             ("import_error", r"ImportError"),
             ("not_found", r"No such file|not found|ENOENT"),
+            ("tests_passed", r"\b(passed|ok)\b"),
         ):
             if re.search(pattern, head):
                 return kind
@@ -196,11 +215,26 @@ class LaRucheAdapter:
 
     # ------------------------------------------------------------ action side
 
-    def to_appel(self, decision: ReflexDecision) -> dict[str, Any] | None:
+    def to_appel(self, decision: ReflexDecision, workspace: str | None = None) -> dict[str, Any] | None:
         template = self.templates.get(decision.action)
         if template is None:
             return None
-        return {"nom": template["nom"], "args": template["args"]}
+        args = template["args"]
+        if isinstance(args, dict):
+            args = dict(args)
+            for key in ("path", "file_path", "directory", "chemin"):
+                value = args.get(key)
+                if isinstance(value, str) and value.startswith("workspace://"):
+                    if not workspace:
+                        return None
+                    root = Path(workspace).resolve()
+                    path = (root / value[len("workspace://"):]).resolve()
+                    if not path.is_relative_to(root):
+                        return None
+                    args[key] = str(path)
+        if not self.reflex_capable(template["nom"], args, workspace):
+            return None
+        return {"nom": template["nom"], "args": args}
 
     def action_from_appel(self, appel: dict[str, Any], workspace: str | None = None) -> tuple[str, bool]:
         """Label for an executed call and whether that call is reflex-capable at all."""
@@ -257,6 +291,7 @@ class LaRucheAdapter:
             "ok": bool(result.get("ok")),
             "incertain": bool(result.get("incertain")),
             "sortie": str(result.get("sortie", ""))[:800],
+            "output_kind": self._output_kind(str(result.get("sortie", ""))),
             "images": int(result.get("images", 0) or 0),
             "consecutive_failures": failures,
         }
@@ -271,16 +306,31 @@ class LaRucheBridge:
     def __init__(self, engine: Paradigm, adapter: LaRucheAdapter | None = None) -> None:
         self.adapter = adapter or LaRucheAdapter()
         self.engine = engine
+        self.engine.action_templates.update(self.adapter.templates)
+        self.adapter.templates = self.engine.action_templates
         self._pending: dict[str, dict[str, Any]] = {}
 
     def decide(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]], workspace: str | None = None) -> dict[str, Any]:
-        state = self.adapter.encode_state(session, messages, schemas)
+        with self.engine.episode_session(session):
+            return self._decide(session, messages, schemas, workspace)
+
+    def _decide(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]], workspace: str | None = None) -> dict[str, Any]:
+        state = self.adapter.encode_state(session, messages, schemas, workspace=workspace)
         if workspace:
             state.context_refs["workspace"] = workspace
-        decision = self.engine.decide(state)
+        def validate(action):
+            proposed = ReflexDecision(action=action)
+            if self.adapter.to_appel(proposed, workspace) is None:
+                return "no_argument_template"
+            previous = self.adapter.last_results.get(session)
+            if previous and previous["key"] == action:
+                return "repeated_reflex_action"
+            return None
+
+        decision = self.engine.decide(state, action_validator=validate)
         payload: dict[str, Any] = {"decision": decision.to_dict(), "state": state.to_dict()}
         if isinstance(decision, ReflexDecision):
-            appel = self.adapter.to_appel(decision)
+            appel = self.adapter.to_appel(decision, workspace)
             if appel is None:
                 # Trusted label without a template cannot be executed: deliberate instead.
                 decision = DeliberateDecision(reason="no_argument_template", family=decision.family, trust_status="active", proposed_action=decision.action)
@@ -291,6 +341,10 @@ class LaRucheBridge:
         return payload
 
     def observe(self, session: str, appel: dict[str, Any], result: dict[str, Any], *, source: str | None = None, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.engine.episode_session(session):
+            return self._observe(session, appel, result, source=source, usage=usage)
+
+    def _observe(self, session: str, appel: dict[str, Any], result: dict[str, Any], *, source: str | None = None, usage: dict[str, Any] | None = None) -> dict[str, Any]:
         pending = self._pending.get(session)
         if pending is None:
             # No decision was asked for this call (should not happen through the bridge):
@@ -322,6 +376,7 @@ class LaRucheBridge:
         return rec
 
     def close(self, session: str, fin: str) -> dict[str, Any]:
-        self._pending.pop(session, None)
-        self.adapter.forget_session(session)
-        return self.engine.close_episode(self.adapter.outcome_from_fin(fin))
+        with self.engine.episode_session(session, close=True):
+            self._pending.pop(session, None)
+            self.adapter.forget_session(session)
+            return self.engine.close_episode(self.adapter.outcome_from_fin(fin))
