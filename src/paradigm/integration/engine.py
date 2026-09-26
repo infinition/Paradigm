@@ -16,9 +16,9 @@ import numpy as np
 
 from ..agent_vertical import AgentDecisionRecord, AgentEpisode, PolicyDecision
 from ..online_learning import OnlineReflexCompiler
-from .shadow import ShadowSampler
 from .contract import DeliberateDecision, Outcome, ParadigmState, ReflexDecision, TrustStatus, VerifiedOutcome
 from .encoder import GenericStateEncoder
+from .shadow import ShadowSampler
 from .trace import TraceSink
 
 
@@ -116,8 +116,8 @@ class Paradigm:
         encoder: GenericStateEncoder | None = None,
         compiler: OnlineReflexCompiler | None = None,
         action_templates: dict[str, dict[str, Any]] | None = None,
-        shadow_sampler: "ShadowSampler | None" = None,
-        trace_sink: "TraceSink | None" = None,
+        shadow_sampler: ShadowSampler | None = None,
+        trace_sink: TraceSink | None = None,
     ) -> None:
         self.policy = policy
         # Optional: deterministic routing of some reflex-eligible decisions to the teacher.
@@ -453,7 +453,7 @@ class Paradigm:
                 "equivalence_contract": self._contract_record(),
                 "llm_tokens_spent": self.llm_tokens_spent,
                 "provider_usage": dict(self.model_usage),
-                "llm_tokens_avoided_estimate": int(round(reflex * mean_tokens)),
+                "llm_tokens_avoided_estimate": round(reflex * mean_tokens),
                 "llm_latency_ms_avoided_estimate": reflex * mean_latency,
                 "active_reflex_version": self.compiler.state.version,
                 "active_families": sorted(f for f, s in manifest.items() if s == TrustStatus.ACTIVE.value),
@@ -491,6 +491,7 @@ class Paradigm:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "compiler": self.compiler, "action_templates": self.action_templates, "counters": self.counters,
+                "encoder": self.encoder,
                 # Stream position: keeps compile-point labels and the shadow schedule continuous across a reload.
                 "episode_counter": self._episode_counter, "closed_episodes": self._closed_episodes,
                 "llm_tokens_spent": self.llm_tokens_spent,
@@ -503,10 +504,15 @@ class Paradigm:
             tmp.replace(path)  # atomic: a failed dump never leaves an empty state file behind
 
     @classmethod
-    def load(cls, path: Path, *, policy: ReflexPolicy, encoder: GenericStateEncoder | None = None, shadow_sampler: ShadowSampler | None = None, trace_sink: TraceSink | None = None) -> "Paradigm":
+    def load(cls, path: Path, *, policy: ReflexPolicy, encoder: GenericStateEncoder | None = None, shadow_sampler: ShadowSampler | None = None, trace_sink: TraceSink | None = None) -> Paradigm:
         with Path(path).open("rb") as fh:
             payload = pickle.load(fh)
-        engine = cls(policy=policy, encoder=encoder, compiler=payload["compiler"], action_templates=payload.get("action_templates"), shadow_sampler=shadow_sampler, trace_sink=trace_sink)
+        stored_encoder = payload.get("encoder")
+        if encoder is not None and stored_encoder is not None and (
+            type(encoder) is not type(stored_encoder) or vars(encoder) != vars(stored_encoder)
+        ):
+            raise ValueError("encoder_configuration_mismatch")
+        engine = cls(policy=policy, encoder=encoder or stored_encoder, compiler=payload["compiler"], action_templates=payload.get("action_templates"), shadow_sampler=shadow_sampler, trace_sink=trace_sink)
         engine.counters.update(payload.get("counters") or {})
         engine._episode_counter = int(payload.get("episode_counter", 0))
         engine._closed_episodes = int(payload.get("closed_episodes", 0))

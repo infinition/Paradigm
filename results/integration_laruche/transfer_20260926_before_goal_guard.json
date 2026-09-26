@@ -1,0 +1,177 @@
+{
+  "teacher": "deterministic_fixture",
+  "tools": "real_python_pytest_and_file_read",
+  "provider_calls": 0,
+  "training_missions": 24,
+  "training_successes": 24,
+  "active_version": 1,
+  "active_families": [
+    "laruche:shell_exec:success:tests_passed",
+    "laruche:start:none:none"
+  ],
+  "held_out_missions": 8,
+  "held_out_successes": 8,
+  "held_out_reflex_decisions": 16,
+  "held_out_total_decisions": 16,
+  "unavailable_tools_defer": true,
+  "incomplete_goal_defers": true,
+  "evaluation": [
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_workspace",
+      "goal_template": "Run the test suite and read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_wording",
+      "goal_template": "Run the tests and then read {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_wording",
+      "goal_template": "Check the test suite, then inspect {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_wording",
+      "goal_template": "Exécute les tests puis lis {workspace}/README.md"
+    },
+    {
+      "success": true,
+      "sources": [
+        "reflex",
+        "reflex"
+      ],
+      "fallback_reasons": [
+        null,
+        null
+      ],
+      "distribution": "new_wording",
+      "goal_template": "Vérifie les tests et consulte {workspace}/README.md"
+    }
+  ],
+  "passed": true
+}

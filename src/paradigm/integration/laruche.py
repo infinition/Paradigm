@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 from dataclasses import dataclass, field
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 from .contract import DeliberateDecision, Outcome, ParadigmState, ReflexDecision, VerifiedOutcome
 from .engine import Paradigm, ReflexPolicy
@@ -24,24 +25,47 @@ FIN_SUCCESS = ("Accomplie",)
 FIN_FAILURE = ("Erreur", "Plafond", "BoucleSterile", "Budget", "Escalade")
 
 
-def canonical_shell(command: str, workspace: str | None = None) -> str:
-    """Reduce equivalent shell phrasings of one command to a canonical form.
+def _shell_argv(command: str, workspace: str | None = None) -> list[str] | None:
+    """Parse one command and a small set of output-only decorations, never a script."""
+    if re.search(r"[$`\n\r\\]", command):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    if workspace and words[:3] == ["cd", workspace, "&&"]:
+        words = words[3:]
+    if ";" in words:
+        index = words.index(";")
+        suffix = words[index + 1:]
+        if not suffix or suffix[0] != "echo" or any(re.search(r"[;&|<>()]", w) for w in suffix):
+            return None
+        words = words[:index]
+    if "|" in words:
+        index = words.index("|")
+        suffix = words[index + 1:]
+        if suffix != ["cat"] and not (
+            len(suffix) == 2 and suffix[0] in {"head", "tail"} and re.fullmatch(r"-\d+", suffix[1])
+        ) and not (
+            len(suffix) == 3 and suffix[0] in {"head", "tail"}
+            and suffix[1] == "-n" and suffix[2].isdigit()
+        ):
+            return None
+        words = words[:index]
+    if words[-3:] == ["2", ">&", "1"]:
+        words = words[:-3]
+    if not words or any(re.search(r"[;&|<>()]", w) for w in words):
+        return None
+    return words
 
-    A leading ``cd <workspace> &&`` is dropped (tools already run in the workspace),
-    and output decorations that do not change the command's effect are removed:
-    ``2>&1``, ``| tail -N``, ``| head -N``, ``; echo ...``. The reflex replays the
-    canonical form, never the model's decorated one.
-    """
-    cmd = command.strip()
-    if workspace:
-        for prefix in (f"cd {workspace} && ", f"cd '{workspace}' && ", f'cd "{workspace}" && '):
-            if cmd.startswith(prefix):
-                cmd = cmd[len(prefix):]
-                break
-    cmd = re.split(r"\s*;\s*echo\b", cmd)[0]
-    cmd = re.split(r"\s*\|\s*(tail|head)\b", cmd)[0]
-    cmd = cmd.replace("2>&1", "").strip()
-    return re.sub(r"\s+", " ", cmd)
+
+def canonical_shell(command: str, workspace: str | None = None) -> str:
+    """Preserve quoted argument contents while normalizing supported decorations."""
+    words = _shell_argv(command, workspace)
+    return shlex.join(words) if words is not None else command.strip()
 
 
 def canonical_args(args: Any) -> str:
@@ -110,13 +134,13 @@ class LaRucheAdapter:
             return False
         if nom == "shell_exec":
             cmd = self.shell_command(self.canonical_call(nom, args, workspace))
-            return bool(cmd) and any(re.fullmatch(p, cmd) for p in self.shell_allow)
+            return bool(cmd) and _shell_argv(cmd) is not None and any(re.fullmatch(p, cmd) for p in self.shell_allow)
         return True
 
     # ------------------------------------------------------ behavioral equivalence
 
     TEST_EXECUTION = "TEST_EXECUTION"
-    EQUIVALENCE_VERSION = "laruche-equivalence-1"
+    EQUIVALENCE_VERSION = "laruche-equivalence-2"
 
     def is_test_execution(self, key: str) -> bool:
         """An allowlisted test command that writes nothing: the guard hook's read-only rule
@@ -132,19 +156,57 @@ class LaRucheAdapter:
         return not re.search(r">|\btee\b", stripped)
 
     def equivalence_class(self, key: str) -> str:
+        # Retained for persisted version-1 bound methods and historical probes.
         return self.TEST_EXECUTION if self.is_test_execution(key) else key
+
+    def scoped_equivalence_class(self, key: str) -> str:
+        """Only pytest invocations with identical targets, options and execution context agree."""
+        template = self.templates.get(key)
+        if not template or template.get("nom") != "shell_exec":
+            return key
+        args = template.get("args")
+        if not self.reflex_capable("shell_exec", args):
+            return key
+        words = _shell_argv(self.shell_command(args) or "")
+        if words and words[:2] in (["python", "-m"], ["python3", "-m"]):
+            words = words[2:]
+        if not words or words[0] != "pytest":
+            return key
+        context = {k: v for k, v in args.items() if k not in {"command", "cmd", "commande"}}
+        if words == ["pytest", "-q"] and not context:
+            return self.TEST_EXECUTION
+        return self.TEST_EXECUTION + ":" + canonical_args({"argv": words, "context": context})
 
     def equivalence_contract(self):
         """Minimal contract: one class, TEST_EXECUTION; every other key is literal. The
         classifier is a bound method, so the contract pickles with the adapter's templates."""
         from ..equivalence import EquivalenceContract
 
-        return EquivalenceContract(version=self.EQUIVALENCE_VERSION, class_of=self.equivalence_class)
+        return EquivalenceContract(version=self.EQUIVALENCE_VERSION, class_of=self.scoped_equivalence_class)
 
     def register_template(self, nom: str, args: Any) -> str:
         key = action_key(nom, args)
-        self.templates[key] = {"nom": nom, "args": args}
+        self.templates.setdefault(key, {"nom": nom, "args": args})
         return key
+
+    @staticmethod
+    def context_key(state: ParadigmState) -> str:
+        """Goal-conditioned evidence, invariant only to explicit workspace binding.
+
+        Input geometry alone can accept opposite instructions. No lexical similarity
+        or language heuristic is sufficient authorization for an unseen instruction.
+        """
+        context = canonical_args([state.domain, state.family, state.goal])
+        return hashlib.sha256(context.encode("utf-8")).hexdigest()
+
+    def supports_goal(self, action: str, state: ParadigmState) -> bool:
+        return self.context_key(state) in self.templates.get(action, {}).get("verified_contexts", [])
+
+    def verify_goal(self, action: str, state: ParadigmState) -> None:
+        contexts = self.templates[action].setdefault("verified_contexts", [])
+        key = self.context_key(state)
+        if key not in contexts:
+            contexts.append(key)
 
     def policy(self) -> ReflexPolicy:
         return ReflexPolicy(allowed_actions=tuple(re.escape(t) + r"#[0-9a-f]{12}" for t in self.reflex_tools), max_risk="low")
@@ -153,9 +215,12 @@ class LaRucheAdapter:
 
     def encode_state(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                      workspace: str | None = None) -> ParadigmState:
-        goal = next((m.get("contenu", "") for m in messages if str(m.get("role", "")).lower() == "utilisateur"), "")
+        instruction = next((m for m in reversed(messages)
+                            if str(m.get("role", "")).lower() == "utilisateur" and not m.get("interne")), {})
+        goal = str(instruction.get("contenu", ""))
         if workspace:
             goal = goal.replace(workspace, "workspace")
+        goal_truncated = len(goal) > self.goal_chars or bool(instruction.get("contenu_tronque"))
         goal = goal[: self.goal_chars]
         observations = [m for m in messages if str(m.get("role", "")).lower() == "observation"]
         recent = tuple(str(m.get("outil") or "?") for m in observations[-3:])
@@ -176,6 +241,8 @@ class LaRucheAdapter:
             "consecutive_failures": int(last.get("consecutive_failures", 0)) if last else 0,
             "last_output_kind": ("image" if last.get("images") else last.get("output_kind", self._output_kind(last["sortie"]))) if last else "none",
         }
+        if goal_truncated:
+            features["goal_truncated"] = True
         return ParadigmState(
             domain="laruche",
             phase="start" if not observations else "after_tool",
@@ -267,8 +334,8 @@ class LaRucheAdapter:
                 return VerifiedOutcome.failure("laruche:camera_image", images=images) if result.get("ok") else VerifiedOutcome.failure("laruche:ResultatOutil")
         if appel is not None and str(appel.get("nom")) == "shell_exec":
             cmd = self.shell_command(self.canonical_call("shell_exec", appel.get("args", {}), workspace))
-            if cmd and any(re.fullmatch(p, cmd) for p in self.shell_allow):
-                if self.TEST_REPORT.search(str(result.get("sortie", ""))[:4000]):
+            if cmd and self.reflex_capable("shell_exec", appel.get("args", {}), workspace):
+                if self.TEST_REPORT.search(str(result.get("sortie", ""))):
                     return VerifiedOutcome.success("laruche:test_report", exit_ok=bool(result.get("ok")))
                 return VerifiedOutcome.unknown("laruche:test_report", reason="no test report in output")
         if result.get("ok"):
@@ -308,7 +375,12 @@ class LaRucheBridge:
         self.engine = engine
         self.engine.action_templates.update(self.adapter.templates)
         self.adapter.templates = self.engine.action_templates
+        contract = getattr(self.engine.compiler, "equivalence", None)
+        owner = getattr(getattr(contract, "class_of", None), "__self__", None)
+        if isinstance(owner, LaRucheAdapter):
+            owner.templates = self.engine.action_templates
         self._pending: dict[str, dict[str, Any]] = {}
+        self._goal_evidence: dict[str, list[tuple[str, ParadigmState]]] = {}
 
     def decide(self, session: str, messages: list[dict[str, Any]], schemas: list[dict[str, Any]], workspace: str | None = None) -> dict[str, Any]:
         with self.engine.episode_session(session):
@@ -319,9 +391,13 @@ class LaRucheBridge:
         if workspace:
             state.context_refs["workspace"] = workspace
         def validate(action):
+            if state.features.get("goal_truncated"):
+                return "incomplete_goal"
             proposed = ReflexDecision(action=action)
             if self.adapter.to_appel(proposed, workspace) is None:
                 return "no_argument_template"
+            if not self.adapter.supports_goal(action, state):
+                return "unverified_goal_context"
             previous = self.adapter.last_results.get(session)
             if previous and previous["key"] == action:
                 return "repeated_reflex_action"
@@ -352,7 +428,8 @@ class LaRucheBridge:
             state = self.adapter.encode_state(session, [], [])
             pending = {"state": state, "source": "deliberative", "observed": 1}
         state = pending["state"]
-        src = source or pending["source"]
+        # A lost response or a client override must never turn a reflex into its own teacher.
+        src = "reflex" if pending["source"] == "reflex" else (source or pending["source"])
         first_of_batch = pending.get("observed", 0) == 0
         pending["observed"] = pending.get("observed", 0) + 1
         workspace = state.context_refs.get("workspace")
@@ -370,6 +447,8 @@ class LaRucheBridge:
         if not capable or not first_of_batch:
             reason = "not_reflex_capable" if not capable else "batched_call"
             outcome = VerifiedOutcome(Outcome.UNKNOWN, {"reason": reason, **outcome.evidence}, outcome.verifier)
+        if src == "deliberative" and outcome.outcome is Outcome.SUCCESS and not state.features.get("goal_truncated"):
+            self._goal_evidence.setdefault(session, []).append((key, state))
         rec = self.engine.observe(state, key, outcome, source=src, metadata=metadata)
         self.adapter.remember_result(session, key, result)
         rec.update({"action": key, "reflex_capable": capable, "first_of_batch": first_of_batch})
@@ -379,4 +458,9 @@ class LaRucheBridge:
         with self.engine.episode_session(session, close=True):
             self._pending.pop(session, None)
             self.adapter.forget_session(session)
-            return self.engine.close_episode(self.adapter.outcome_from_fin(fin))
+            outcome = self.adapter.outcome_from_fin(fin)
+            evidence = self._goal_evidence.pop(session, [])
+            if outcome.outcome is Outcome.SUCCESS:
+                for action, state in evidence:
+                    self.adapter.verify_goal(action, state)
+            return self.engine.close_episode(outcome)
