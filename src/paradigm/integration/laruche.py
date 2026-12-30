@@ -447,7 +447,7 @@ class LaRucheBridge:
         if not capable or not first_of_batch:
             reason = "not_reflex_capable" if not capable else "batched_call"
             outcome = VerifiedOutcome(Outcome.UNKNOWN, {"reason": reason, **outcome.evidence}, outcome.verifier)
-        if src == "deliberative" and outcome.outcome is Outcome.SUCCESS and not state.features.get("goal_truncated"):
+        if self.engine.mode != "off" and src == "deliberative" and outcome.outcome is Outcome.SUCCESS and not state.features.get("goal_truncated"):
             self._goal_evidence.setdefault(session, []).append((key, state))
         rec = self.engine.observe(state, key, outcome, source=src, metadata=metadata)
         self.adapter.remember_result(session, key, result)
@@ -460,7 +460,7 @@ class LaRucheBridge:
             self.adapter.forget_session(session)
             outcome = self.adapter.outcome_from_fin(fin)
             evidence = self._goal_evidence.pop(session, [])
-            if outcome.outcome is Outcome.SUCCESS:
+            if self.engine.mode != "off" and outcome.outcome is Outcome.SUCCESS:
                 for action, state in evidence:
                     self.adapter.verify_goal(action, state)
             return self.engine.close_episode(outcome)

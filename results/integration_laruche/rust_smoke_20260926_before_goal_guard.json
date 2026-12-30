@@ -4,7 +4,7 @@
   "agent_loop": "real_laruche_butinage_rust",
   "exit_code": 0,
   "stdout": "\nrunning 1 test\ntest paradigm_bridge_learns_from_the_real_loop_and_takes_over_tool_decisions ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s\n\n",
-  "stderr": "   Compiling laruche-essaim v1.7.0 (/Users/infinition/Coding/laruche/laruche/laruche-essaim)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.03s\nwarning: the following packages contain code that will be rejected by a future version of Rust: block v0.1.6\nnote: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`\n     Running tests/paradigm_smoke.rs (target/debug/deps/paradigm_smoke-856410dd7d9b3d57)\nfixture LLM calls per mission: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1]\n",
+  "stderr": "   Compiling laruche-essaim v1.7.0 (<workspace>/laruche/laruche-essaim)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.03s\nwarning: the following packages contain code that will be rejected by a future version of Rust: block v0.1.6\nnote: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`\n     Running tests/paradigm_smoke.rs (target/debug/deps/paradigm_smoke-856410dd7d9b3d57)\nfixture LLM calls per mission: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1]\n",
   "telemetry": {
     "reflex_decisions": 8,
     "deliberative_decisions": 64,

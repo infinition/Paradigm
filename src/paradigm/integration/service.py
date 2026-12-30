@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 from .contract import Outcome, ParadigmState, VerifiedOutcome
 from .engine import Paradigm
 from .laruche import LaRucheAdapter, LaRucheBridge
+from .trace import TraceSink
 
 
 def _outcome_from_payload(data: dict[str, Any]) -> VerifiedOutcome:
@@ -27,6 +28,63 @@ class ParadigmService:
         self.bridge = LaRucheBridge(engine, adapter)
         self.state_file = Path(state_file) if state_file else None
         self._lock = threading.RLock()
+        self.trace_path = engine.trace_sink.path if engine.trace_sink else (
+            self.state_file.with_name("experience.jsonl") if self.state_file else None
+        )
+        if engine.capture_enabled and engine.trace_sink is None and self.trace_path is not None:
+            engine.trace_sink = TraceSink(self.trace_path, attempt_id="laruche-live")
+
+    def configuration(self) -> dict[str, Any]:
+        return {"mode": self.engine.mode, "capture_enabled": self.engine.trace_sink is not None,
+                "capture_available": self.trace_path is not None,
+                "raw_available": self.trace_path is not None and self.trace_path.is_file()}
+
+    def configure(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = body.get("mode", self.engine.mode)
+        capture = body.get("capture_enabled", self.engine.trace_sink is not None)
+        if mode not in {"off", "observe", "active"} or not isinstance(capture, bool):
+            raise ValueError("invalid_configuration")
+        if capture and self.trace_path is None:
+            raise ValueError("persistence_required")
+        if capture and self.engine.trace_sink is None:
+            self.engine.trace_sink = TraceSink(self.trace_path, attempt_id="laruche-live")
+        elif not capture and self.engine.trace_sink is not None:
+            self.engine.trace_sink.close()
+            self.engine.trace_sink = None
+        self.engine.capture_enabled = capture
+        self.engine.mode = mode
+        self._persist()
+        return self.configuration()
+
+    def experiences(self, kind: str, offset: int, limit: int) -> dict[str, Any]:
+        if kind not in {"trusted", "raw"} or offset < 0 or not 1 <= limit <= 500:
+            raise ValueError("invalid_experience_query")
+        rows = []
+        total = 0
+        if kind == "raw":
+            if self.trace_path is not None and self.trace_path.is_file():
+                with self.trace_path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if not line.endswith("\n"):
+                            continue
+                        if offset <= total < offset + limit:
+                            rows.append(json.loads(line))
+                        total += 1
+        else:
+            for episode in self.engine.compiler.buffer.episodes:
+                for trace in episode.traces:
+                    if offset <= total < offset + limit:
+                        rows.append({"record": "trusted", "episode_id": episode.task_id,
+                                     "family": trace.metadata.get("family", episode.family),
+                                     "action": trace.action, "features": trace.features.tolist(),
+                                     "valid": trace.valid, "weight": trace.weight,
+                                     "metadata": dict(trace.metadata),
+                                     "template": self.engine.action_templates.get(trace.action)})
+                    total += 1
+        return {"schema": "paradigm-experiences-1", "kind": kind, "offset": offset,
+                "total": total, "records": rows, "next_offset": offset + len(rows),
+                "encoder": {"type": type(self.engine.encoder).__name__,
+                            "dimensions": self.engine.encoder.dims}}
 
     def _persist(self) -> None:
         if self.state_file is not None:
@@ -34,6 +92,13 @@ class ParadigmService:
 
     def handle(self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._lock:
+            if method == "GET" and path == "/v1/config":
+                return 200, self.configuration()
+            if method == "POST" and path == "/v1/config":
+                return 200, self.configure(body)
+            if method == "GET" and path == "/v1/experiences":
+                return 200, self.experiences(query.get("kind", ["trusted"])[0],
+                    int(query.get("offset", ["0"])[0]), int(query.get("limit", ["50"])[0]))
             if method == "GET" and path == "/v1/health":
                 return 200, {"ok": True, "active_reflex_version": self.engine.compiler.state.version}
             if method == "GET" and path == "/v1/telemetry":
@@ -41,7 +106,7 @@ class ParadigmService:
             if method == "GET" and path == "/v1/manifest":
                 return 200, {"trust_manifest": self.engine.trust_manifest()}
             if method == "GET" and path == "/v1/log":
-                last = int(query.get("last", ["50"])[0])
+                last = max(1, min(500, int(query.get("last", ["50"])[0])))
                 return 200, {"decisions": self.engine.decision_log(last=last)}
             if method == "POST" and path == "/v1/explain":
                 return 200, self.engine.explain(ParadigmState.from_dict(body["state"]))
@@ -87,6 +152,8 @@ def make_handler(service: ParadigmService):
             raw = self.rfile.read(length) if length else b""
             try:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(body, dict):
+                    raise ValueError("object_required")
                 status, payload = service.handle(method, parsed.path, parse_qs(parsed.query), body)
             except (KeyError, ValueError, TypeError) as exc:
                 status, payload = 400, {"error": f"{type(exc).__name__}: {exc}"}

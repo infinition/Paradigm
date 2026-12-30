@@ -124,6 +124,8 @@ class Paradigm:
         self.shadow_sampler = shadow_sampler
         # Optional: raw experience capture. Write-only, consulted by nothing here.
         self.trace_sink = trace_sink
+        self.mode = "active"
+        self.capture_enabled = trace_sink is not None
         self.encoder = encoder or GenericStateEncoder()
         self.compiler = compiler or OnlineReflexCompiler(
             min_episodes=8, compile_every=4, validation_fraction=0.25, minimum_ood_acceptance=0.65,
@@ -220,6 +222,9 @@ class Paradigm:
             "reason": None,
         }
         selection = self.compiler.state.selection
+        if self.mode != "active":
+            result["reason"] = "paradigm_disabled" if self.mode == "off" else "observation_mode"
+            return result
         if selection is None:
             result["reason"] = "no_active_reflex"
             return result
@@ -319,6 +324,8 @@ class Paradigm:
         metadata = dict(metadata or {})
         with self._lock:
             features = self.encoder.encode(state)
+            if self.mode == "off":
+                source = "disabled"
             tokens = int(metadata.get("llm_tokens", 0) or 0)
             llm_latency = float(metadata.get("llm_latency_ms", 0.0) or 0.0)
             step = _Step(state, features, action, source, float(metadata.get("confidence", 0.0) or 0.0), outcome.outcome, float(metadata.get("decision_latency_ms", 0.0) or 0.0), tokens, llm_latency)
@@ -383,6 +390,8 @@ class Paradigm:
                 return result
             if not steps:
                 return result
+            if self.mode == "off":
+                return result
             episode = AgentEpisode(task_id=episode_id, family=family or steps[-1].state.family, success=True, steps=len(steps))
             for s in steps:
                 validated = s.outcome is Outcome.SUCCESS
@@ -440,6 +449,7 @@ class Paradigm:
             manifest = self.trust_manifest()
             shadow = self.counters.get("shadow_sample_decisions", 0)
             return {
+                "mode": self.mode,
                 "reflex_decisions": reflex,
                 "deliberative_decisions": deliberative,
                 "natural_model_calls": deliberative - shadow,
@@ -490,6 +500,7 @@ class Paradigm:
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
+                "mode": self.mode, "capture_enabled": self.capture_enabled,
                 "compiler": self.compiler, "action_templates": self.action_templates, "counters": self.counters,
                 "encoder": self.encoder,
                 # Stream position: keeps compile-point labels and the shadow schedule continuous across a reload.
@@ -514,6 +525,8 @@ class Paradigm:
             raise ValueError("encoder_configuration_mismatch")
         engine = cls(policy=policy, encoder=encoder or stored_encoder, compiler=payload["compiler"], action_templates=payload.get("action_templates"), shadow_sampler=shadow_sampler, trace_sink=trace_sink)
         engine.counters.update(payload.get("counters") or {})
+        engine.mode = payload.get("mode", "active")
+        engine.capture_enabled = trace_sink is not None or bool(payload.get("capture_enabled", False))
         engine._episode_counter = int(payload.get("episode_counter", 0))
         engine._closed_episodes = int(payload.get("closed_episodes", 0))
         engine.llm_tokens_spent = int(payload.get("llm_tokens_spent", 0))
